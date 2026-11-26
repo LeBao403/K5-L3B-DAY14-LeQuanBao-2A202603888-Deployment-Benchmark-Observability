@@ -1,18 +1,39 @@
 # ============================================================
-# TODO (tiêu chí 1): viết lại thành Dockerfile production
-#   • Multi-stage build: stage builder cài dependencies, stage runtime chỉ copy kết quả
-#   • Base image slim (vd python:3.11-slim) và chạy bằng user non-root
-#   • Có HEALTHCHECK gọi GET /health
-#   • Image cuối < 500 MB
-#   • CMD lắng nghe theo biến PORT (mặc định 8000) và uvicorn phải là PID 1
-#     (exec form, hoặc `sh -c "exec uvicorn ..."`) để nhận SIGTERM khi `docker stop`
-#
-# Bản dưới đây build và chạy được nhưng CHƯA đạt yêu cầu nào ở trên.
+# Production Dockerfile — multi-stage, non-root
 # ============================================================
-FROM python:3.11
+
+# Stage 1: builder — chỉ để cài dependencies
+FROM python:3.11-slim AS builder
+
+WORKDIR /build
+COPY requirements.txt .
+# --prefix: gom toàn bộ package vào /install để copy sang stage sau
+RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
+
+
+# Stage 2: runtime — image thật được deploy
+FROM python:3.11-slim AS runtime
+
+RUN useradd --create-home --uid 10001 appuser
 
 WORKDIR /app
-COPY . .
-RUN pip install -r requirements.txt
 
-CMD uvicorn app.main:app --host 0.0.0.0 --port 8000
+# /usr/local nằm sẵn trong đường tìm package của Python, user nào cũng đọc được
+COPY --from=builder /install /usr/local
+COPY app/ ./app/
+COPY utils/ ./utils/
+
+USER appuser
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PORT=8000
+
+EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD python -c "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.getenv('PORT', '8000') + '/health', timeout=3)" || exit 1
+
+# exec: uvicorn thay chỗ shell và là PID 1, nên nhận được SIGTERM khi `docker stop`.
+# --timeout-graceful-shutdown 8: chờ request đang chạy, vẫn xong trước hạn 10s của Docker.
+CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 2 --timeout-graceful-shutdown 8 --no-access-log"]
